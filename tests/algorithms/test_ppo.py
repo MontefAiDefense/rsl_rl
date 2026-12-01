@@ -354,9 +354,18 @@ def _train_one_iteration(
         ppo.transition.actions = data["actions"][step][envs]
         ppo.transition.actions_log_prob = ppo.actor.get_output_log_prob(ppo.transition.actions).detach()
         ppo.process_env_step(obs_seq[step + 1], data["rewards"][step][envs], data["dones"][step][envs], {})
+    st = ppo.storage
+    bootstrap = st.rewards[-1] + ppo.gamma * (1.0 - st.dones[-1].float()) * ppo.critic(obs_seq[-1]).detach()
     ppo.compute_returns(obs_seq[-1])
+    last_return = st.returns[-1].clone()
     ppo.update()
-    return {"actor": ppo.actor.state_dict(), "critic": ppo.critic.state_dict(), "advantages": normalized[0]}
+    return {
+        "actor": ppo.actor.state_dict(),
+        "critic": ppo.critic.state_dict(),
+        "advantages": normalized[0],
+        "bootstrap": bootstrap,
+        "last_return": last_return,
+    }
 
 
 class TestMultiGPU:
@@ -384,3 +393,17 @@ class TestMultiGPU:
                 torch.testing.assert_close(outs[0][model][key], ref[model][key])
             for key, value in outs[0][model].items():
                 assert torch.equal(outs[1][model][key], value), f"{model} {key} differs between ranks"
+
+    def test_bootstrap_uses_rollout_statistics(self, tmp_path: Path) -> None:
+        """The last value is computed with the normalizer statistics the stored values were computed with."""
+        gen = torch.Generator().manual_seed(2)
+        num_envs = 2 * NUM_ENVS
+        offset = torch.arange(num_envs).unsqueeze(1).float()
+        data = {
+            "obs": [offset + torch.randn(num_envs, OBS_DIM, generator=gen) for _ in range(NUM_STEPS + 1)],
+            "actions": torch.randn(NUM_STEPS, num_envs, NUM_ACTIONS, generator=gen),
+            "rewards": torch.randn(NUM_STEPS, num_envs, generator=gen),
+            "dones": torch.zeros(NUM_STEPS, num_envs),
+        }
+        for out in run_distributed(_train_one_iteration, 2, tmp_path, data, False, True):
+            torch.testing.assert_close(out["last_return"], out["bootstrap"])
