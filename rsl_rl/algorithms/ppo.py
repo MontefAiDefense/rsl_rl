@@ -452,12 +452,12 @@ class PPO:
         return alg
 
     def broadcast_parameters(self) -> None:
-        """Broadcast the parameters and buffers of the models from GPU 0 to all GPUs."""
+        """Broadcast every tensor of the models' state dicts from GPU 0 to all GPUs."""
         modules = [self._raw_actor, self._raw_critic]
         if self.rnd:
             modules.append(self.rnd.predictor)
         for module in modules:
-            for tensor in [*module.parameters(), *module.buffers()]:
+            for tensor in module.state_dict(keep_vars=True).values():
                 torch.distributed.broadcast(tensor.data, src=0)
         with torch.no_grad():
             for normalizer in self._normalizers():

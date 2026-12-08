@@ -276,9 +276,9 @@ class Distillation:
         return alg
 
     def broadcast_parameters(self) -> None:
-        """Broadcast the parameters and buffers of the models from GPU 0 to all GPUs."""
+        """Broadcast every tensor of the models' state dicts from GPU 0 to all GPUs."""
         for module in (self._raw_student, self._raw_teacher):
-            for tensor in [*module.parameters(), *module.buffers()]:
+            for tensor in module.state_dict(keep_vars=True).values():
                 torch.distributed.broadcast(tensor.data, src=0)
         with torch.no_grad():
             for module in [*self._raw_student.modules(), *self._raw_teacher.modules()]:
