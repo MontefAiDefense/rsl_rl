@@ -324,7 +324,12 @@ class TestAdaptiveLearningRate:
 
 
 def _train_one_iteration(
-    rank: int, world_size: int, data: dict[str, torch.Tensor], per_mini_batch: bool, multi_gpu: bool
+    rank: int,
+    world_size: int,
+    data: dict[str, torch.Tensor],
+    per_mini_batch: bool,
+    multi_gpu: bool,
+    obs_normalization: bool = True,
 ) -> dict:
     """Run one PPO rollout and update on this rank's share of the environments and return the results."""
     envs = slice(None) if not multi_gpu else torch.arange(data["rewards"].shape[1]).chunk(world_size)[rank]
@@ -332,8 +337,8 @@ def _train_one_iteration(
     num_envs = obs_seq[0].batch_size[0]
     obs_groups = {"actor": ["policy"], "critic": ["policy"]}
     torch.manual_seed(0)
-    actor = _make_actor(obs_seq[0], obs_groups, NUM_ACTIONS, obs_normalization=True)
-    critic = _make_critic(obs_seq[0], obs_groups, obs_normalization=True)
+    actor = _make_actor(obs_seq[0], obs_groups, NUM_ACTIONS, obs_normalization=obs_normalization)
+    critic = _make_critic(obs_seq[0], obs_groups, obs_normalization=obs_normalization)
     storage = RolloutStorage("rl", num_envs, NUM_STEPS, obs_seq[0], [NUM_ACTIONS])
     multi_gpu_cfg = {"global_rank": rank, "world_size": world_size} if multi_gpu else None
     ppo = PPO(
@@ -366,6 +371,22 @@ def _train_one_iteration(
         "bootstrap": bootstrap,
         "last_return": last_return,
     }
+
+
+def _broadcast_after_local_update(rank: int, world_size: int) -> dict:
+    """Update rank 0's actor normalizer alone, broadcast the parameters, then merge with no new data."""
+    obs = TensorDict({"policy": torch.zeros(NUM_ENVS, OBS_DIM)}, batch_size=[NUM_ENVS])
+    obs_groups = {"actor": ["policy"], "critic": ["policy"]}
+    torch.manual_seed(rank)
+    actor = _make_actor(obs, obs_groups, NUM_ACTIONS, obs_normalization=True)
+    critic = _make_critic(obs, obs_groups, obs_normalization=True)
+    storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
+    ppo = PPO(actor, critic, storage, multi_gpu_cfg={"global_rank": rank, "world_size": world_size})
+    if rank == 0:
+        ppo.actor.obs_normalizer.update(3.0 + torch.arange(4 * OBS_DIM, dtype=torch.float).view(4, OBS_DIM))
+    ppo.broadcast_parameters()
+    ppo._sync_normalizers()
+    return {"count": ppo.actor.obs_normalizer.count, "mean": ppo.actor.obs_normalizer.mean}
 
 
 class TestMultiGPU:
@@ -407,3 +428,24 @@ class TestMultiGPU:
         }
         for out in run_distributed(_train_one_iteration, 2, tmp_path, data, False, True):
             torch.testing.assert_close(out["last_return"], out["bootstrap"])
+
+    def test_advantages_match_one_process_per_element(self, tmp_path: Path) -> None:
+        """Without obs normalization the ranks' advantages are those of one process holding every env."""
+        gen = torch.Generator().manual_seed(3)
+        num_envs = 2 * NUM_ENVS
+        data = {
+            "obs": [torch.randn(num_envs, OBS_DIM, generator=gen) for _ in range(NUM_STEPS + 1)],
+            "actions": torch.randn(NUM_STEPS, num_envs, NUM_ACTIONS, generator=gen),
+            "rewards": torch.randn(NUM_STEPS, num_envs, generator=gen),
+            "dones": (torch.rand(NUM_STEPS, num_envs, generator=gen) < 0.1).float(),
+        }
+        ref = _train_one_iteration(0, 1, data, False, False, False)
+        outs = run_distributed(_train_one_iteration, 2, tmp_path, data, False, True, False)
+        torch.testing.assert_close(torch.cat([out["advantages"] for out in outs], dim=1), ref["advantages"])
+
+    def test_broadcast_restarts_the_normalizer_sync(self, tmp_path: Path) -> None:
+        """A sync right after a broadcast keeps rank 0's statistics instead of counting its local batch again."""
+        outs = run_distributed(_broadcast_after_local_update, 2, tmp_path)
+        for out in outs:
+            assert out["count"] == 4
+            torch.testing.assert_close(out["mean"], outs[0]["mean"])

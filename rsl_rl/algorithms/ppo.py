@@ -464,13 +464,19 @@ class PPO:
         self._raw_critic.load_state_dict(model_params[1])
         if self.rnd:
             self.rnd.predictor.load_state_dict(model_params[2])
+        with torch.no_grad():
+            for normalizer in self._normalizers():
+                normalizer._snapshot()
+
+    def _normalizers(self) -> list[EmpiricalNormalization]:
+        """Every empirical normalizer of the actor, the critic and RND."""
+        modules = [self._raw_actor, self._raw_critic, *([self.rnd] if self.rnd else [])]
+        return [m for m in chain.from_iterable(m.modules() for m in modules) if isinstance(m, EmpiricalNormalization)]
 
     def _sync_normalizers(self) -> None:
         """Merge the batches of all GPUs since the last call into every empirical normalizer."""
-        modules = [self._raw_actor, self._raw_critic, *([self.rnd] if self.rnd else [])]
-        for module in chain.from_iterable(m.modules() for m in modules):
-            if isinstance(module, EmpiricalNormalization):
-                module.sync()
+        for normalizer in self._normalizers():
+            normalizer.sync()
 
     def _normalize_advantages(self, advantages: torch.Tensor) -> torch.Tensor:
         """Normalize advantages by their mean and unbiased std, taken over all GPUs in multi-GPU training."""
