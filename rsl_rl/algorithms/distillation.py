@@ -12,6 +12,7 @@ from tensordict import TensorDict
 
 from rsl_rl.env import VecEnv
 from rsl_rl.models import MLPModel
+from rsl_rl.modules import EmpiricalNormalization
 from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import compile_model, resolve_callable, resolve_obs_groups, resolve_optimizer
 
@@ -283,6 +284,10 @@ class Distillation:
         # Load the model parameters on all GPUs from source GPU
         self._raw_student.load_state_dict(model_params[0])
         self._raw_teacher.load_state_dict(model_params[1])
+        with torch.no_grad():
+            for module in [*self._raw_student.modules(), *self._raw_teacher.modules()]:
+                if isinstance(module, EmpiricalNormalization):
+                    module._snapshot()
 
     def reduce_parameters(self) -> None:
         """Collect gradients from all GPUs and average them.

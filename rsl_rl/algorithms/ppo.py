@@ -14,6 +14,7 @@ from tensordict import TensorDict
 from rsl_rl.env import VecEnv
 from rsl_rl.extensions import RandomNetworkDistillation, Symmetry, resolve_rnd_config, resolve_symmetry_config
 from rsl_rl.models import MLPModel
+from rsl_rl.modules import EmpiricalNormalization
 from rsl_rl.storage import RolloutStorage
 from rsl_rl.utils import compile_model, resolve_callable, resolve_obs_groups, resolve_optimizer
 
@@ -163,11 +164,13 @@ class PPO:
     def compute_returns(self, obs: TensorDict) -> None:
         """Compute return and advantage targets from stored transitions."""
         st = self.storage
-        # Compute values for the last step
+        # Compute values for the last step with the normalizer statistics the stored values were computed with
         critic_hidden_state = self.critic.get_hidden_state()
         last_values = self.critic(obs).detach()
         # Restore the critic's hidden state so the next rollout is not affected by the forward pass
         self.critic.reset(hidden_state=critic_hidden_state)
+        if self.is_multi_gpu:
+            self._sync_normalizers()
         # Compute returns and advantages
         advantage = 0
         for step in reversed(range(st.num_transitions_per_env)):
@@ -185,7 +188,7 @@ class PPO:
         st.advantages = st.returns - st.values
         # Normalize the advantages if per minibatch normalization is not used
         if not self.normalize_advantage_per_mini_batch:
-            st.advantages = (st.advantages - st.advantages.mean()) / (st.advantages.std() + 1e-8)
+            st.advantages = self._normalize_advantages(st.advantages)
 
     def update(self) -> dict[str, float]:
         """Run optimization epochs over stored batches and return mean losses."""
@@ -210,7 +213,7 @@ class PPO:
             # Check if we should normalize advantages per mini-batch
             if self.normalize_advantage_per_mini_batch:
                 with torch.no_grad():
-                    batch.advantages = (batch.advantages - batch.advantages.mean()) / (batch.advantages.std() + 1e-8)  # type: ignore
+                    batch.advantages = self._normalize_advantages(batch.advantages)  # type: ignore
 
             # Perform symmetric augmentation if enabled
             if self.symmetry:
@@ -461,6 +464,31 @@ class PPO:
         self._raw_critic.load_state_dict(model_params[1])
         if self.rnd:
             self.rnd.predictor.load_state_dict(model_params[2])
+        with torch.no_grad():
+            for normalizer in self._normalizers():
+                normalizer._snapshot()
+
+    def _normalizers(self) -> list[EmpiricalNormalization]:
+        """Every empirical normalizer of the actor, the critic and RND."""
+        modules = [self._raw_actor, self._raw_critic, *([self.rnd] if self.rnd else [])]
+        return [m for m in chain.from_iterable(m.modules() for m in modules) if isinstance(m, EmpiricalNormalization)]
+
+    def _sync_normalizers(self) -> None:
+        """Merge the batches of all GPUs since the last call into every empirical normalizer."""
+        for normalizer in self._normalizers():
+            normalizer.sync()
+
+    def _normalize_advantages(self, advantages: torch.Tensor) -> torch.Tensor:
+        """Normalize advantages by their mean and unbiased std, taken over all GPUs in multi-GPU training."""
+        if not self.is_multi_gpu:
+            return (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        adv = advantages.double()
+        moments = torch.stack((adv.new_tensor(adv.numel()), adv.sum(), adv.square().sum()))
+        torch.distributed.all_reduce(moments)
+        count, total, total_sq = moments
+        mean = total / count
+        std = ((total_sq - count * mean.square()) / (count - 1)).clamp_min(0.0).sqrt()
+        return (advantages - mean.to(advantages.dtype)) / (std.to(advantages.dtype) + 1e-8)
 
     def reduce_parameters(self) -> None:
         """Collect gradients from all GPUs and average them.
